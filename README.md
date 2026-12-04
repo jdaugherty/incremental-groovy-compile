@@ -235,15 +235,44 @@ is measured:
 | `benchmark.scenarios`     | all                | the scenarios to run, comma-separated, as `results.csv` names them  |
 | `benchmark.gradleVersion` | the one running it | the Gradle version that builds the generated projects               |
 
+### Snapshots
+
+Every push to `main` publishes the `-SNAPSHOT` version of `gradle.properties` to the snapshot repository of the
+Central Portal:
+
+```groovy
+// settings.gradle
+pluginManagement {
+    repositories {
+        maven { url = 'https://central.sonatype.com/repository/maven-snapshots/' }
+        gradlePluginPortal()
+    }
+}
+```
+
 ### Releasing
 
-Pushing a tag `v<version>` runs the release workflow, which builds that version, signs it and uploads it to the
-[Central Portal](https://central.sonatype.com/publishing/deployments). The upload waits there to be released by
-hand. A release cannot be changed or removed.
+The Release Notes workflow keeps a draft release on GitHub for the version of `gradle.properties`, listing the pull
+requests merged since the last release under the heading of their label: `enhancement`, `bug`, `documentation`,
+`maintenance` or `deps`.
 
-The workflow needs the repository secrets `MAVEN_CENTRAL_USERNAME` and `MAVEN_CENTRAL_PASSWORD`, the user token
-of the portal account, and `SIGNING_KEY` and `SIGNING_PASSWORD`, the ASCII-armored PGP private key and its
-passphrase. The public key has to be on a key server that Maven Central reads.
+1. Publish the draft. For a version other than the one it names, change the version in `gradle.properties` first:
+   the release workflow refuses a tag that does not match it.
+2. The Release workflow builds the tag, signs it, uploads it to the
+   [Central Portal](https://central.sonatype.com/publishing/deployments) and waits for the portal to validate it.
+3. It then waits for the `release` environment to be approved, in the run of the workflow. Approved, it releases the
+   deployment to Maven Central. A release cannot be changed or removed. To give it up instead, reject the approval
+   and drop the deployment in the portal, or with `./gradlew dropMavenCentralDeployment -PcentralDeploymentId=<id>`.
+4. It opens a pull request that moves `gradle.properties` to the next snapshot.
+
+A release marked as a pre-release, such as `v0.1.0-RC1`, is released the same way, without the pull request.
+
+The workflows need the repository secrets `MAVEN_CENTRAL_USERNAME` and `MAVEN_CENTRAL_PASSWORD`, the user token
+of the portal account, and for the PGP key either `SIGNING_KEY`, the last 8 characters of its id, `SIGNING_PASSWORD`, its passphrase,
+and `SECRING_FILE`, the keyring file that has it, in Base64; or `SIGNING_KEY`, the ASCII-armored private key,
+and `SIGNING_PASSWORD`. The public key has to be on a key server that Maven Central reads. The repository needs an
+environment named `release` with required reviewers, the namespace has to be enabled for snapshots in the portal,
+and GitHub Actions has to be allowed to create pull requests, in the settings of the repository under Actions.
 
 ## License
 
