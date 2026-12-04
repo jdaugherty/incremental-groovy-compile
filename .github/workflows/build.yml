@@ -15,17 +15,68 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, '[0-9]+.[0-9]+.x']
   pull_request:
+  # Started by the Release workflow for the pull request it opens, which GitHub starts no workflow for
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew build
+          distribution: liberica
+          java-version-file: .sdkmanrc
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - run: ./gradlew build --stacktrace
+      - name: Test reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports
+          path: |
+            build/reports/tests
+            build/reports/rat
+          if-no-files-found: ignore
+
+  snapshot:
+    name: Publish Snapshot
+    # not for forks, which have no credentials
+    if: github.repository == 'jdaugherty/incremental-groovy-compile' && github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: liberica
+          java-version-file: .sdkmanrc
+      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      # SIGNING_KEY is the id of a key in the keyring of SECRING_FILE, or the armored key itself, without a keyring
+      - name: Keyring
+        env:
+          SECRING_FILE: ${{ secrets.SECRING_FILE }}
+        run: |
+          if [ -n "$SECRING_FILE" ]; then
+            echo "$SECRING_FILE" | base64 -d > "$RUNNER_TEMP/secring.gpg"
+            echo "ORG_GRADLE_PROJECT_signingSecretKeyRingFile=$RUNNER_TEMP/secring.gpg" >> "$GITHUB_ENV"
+          fi
+      # Signed as a release is, so that a key or passphrase that does not work shows here and not in a release
+      - run: ./gradlew publishAllPublicationsToCentralSnapshotsRepository --stacktrace
+        env:
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.SIGNING_PASSWORD }}

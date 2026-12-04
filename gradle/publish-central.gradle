@@ -19,16 +19,123 @@
  *
  *     ./gradlew publishToMavenCentral -Pversion=0.1.0
  *
- * builds the artifacts with their signatures and checksums into build/central-staging, zips them and uploads the bundle.
- * The upload is left for a person to release or drop at https://central.sonatype.com/publishing/deployments unless
- * -PcentralPublishingType=AUTOMATIC is given. A release cannot be changed or removed.
+ * builds the artifacts with their signatures and checksums into build/central-staging, zips them, uploads the bundle and
+ * waits for the portal to validate it. The id of the deployment is written to build/central-bundle/deployment-id.txt.
+ * The deployment is then left to be released or dropped, at https://central.sonatype.com/publishing/deployments or with
  *
- * It needs the token of a Central Portal account and a PGP key, as Gradle properties or as the environment variables
- * ORG_GRADLE_PROJECT_<name>:
+ *     ./gradlew releaseMavenCentralDeployment -PcentralDeploymentId=<id>
+ *     ./gradlew dropMavenCentralDeployment -PcentralDeploymentId=<id>
+ *
+ * unless -PcentralPublishingType=AUTOMATIC is given. A release cannot be changed or removed.
+ *
+ *     ./gradlew publishAllPublicationsToCentralSnapshotsRepository
+ *
+ * publishes a -SNAPSHOT version to the snapshot repository of the portal, which the namespace has to be enabled for.
+ *
+ * All of them need the token of a Central Portal account, and a release a PGP key, as Gradle properties or as the
+ * environment variables ORG_GRADLE_PROJECT_<name>:
  *
  *     mavenCentralUsername, mavenCentralPassword   the user token generated in the portal
- *     signingKey, signingPassword                  the ASCII-armored private key and its passphrase
+ *     signingKey, signingPassword                  the ASCII-armored private key and its passphrase, or the id of
+ *                                                  a key, its last 8 characters, and its passphrase, with
+ *     signingSecretKeyRingFile                     the keyring file that has the key
  */
+
+import groovy.json.JsonSlurper
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.time.Duration
+
+/** The Publisher API of the Central Portal, see https://central.sonatype.org/publish/publish-portal-api/ */
+class CentralPortal {
+    static final String API = 'https://central.sonatype.com/api/v1/publisher'
+
+    private final String token
+    private final HttpClient client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build()
+
+    CentralPortal(Provider<String> username, Provider<String> password) {
+        if (!username.present || !password.present) {
+            throw new GradleException('The token of the Central Portal is missing: set mavenCentralUsername and mavenCentralPassword.')
+        }
+        token = "${username.get()}:${password.get()}".getBytes('UTF-8').encodeBase64().toString()
+    }
+
+    HttpResponse<String> send(String method, String path, HttpRequest.BodyPublisher body = HttpRequest.BodyPublishers.noBody(), String contentType = null) {
+        def request = HttpRequest.newBuilder(URI.create("${API}${path}"))
+            .header('Authorization', "Bearer ${token}")
+            .timeout(Duration.ofMinutes(10))
+            .method(method, body)
+        if (contentType) {
+            request.header('Content-Type', contentType)
+        }
+        return client.send(request.build(), HttpResponse.BodyHandlers.ofString())
+    }
+
+    /** Uploads a bundle and returns the id of its deployment. */
+    String upload(File bundle, String name, String publishingType) {
+        String boundary = "----gradle-${UUID.randomUUID()}"
+        byte[] head = ("--${boundary}\r\n" +
+            "Content-Disposition: form-data; name=\"bundle\"; filename=\"${bundle.name}\"\r\n" +
+            "Content-Type: application/octet-stream\r\n\r\n").getBytes('UTF-8')
+        byte[] tail = "\r\n--${boundary}--\r\n".getBytes('UTF-8')
+        String query = "name=${URLEncoder.encode(name, 'UTF-8')}&publishingType=${URLEncoder.encode(publishingType, 'UTF-8')}"
+        def response = send('POST', "/upload?${query}", HttpRequest.BodyPublishers.concat(
+            HttpRequest.BodyPublishers.ofByteArray(head),
+            HttpRequest.BodyPublishers.ofFile(bundle.toPath()),
+            HttpRequest.BodyPublishers.ofByteArray(tail)), "multipart/form-data; boundary=${boundary}")
+        if (response.statusCode() != 201) {
+            throw new GradleException("The Central Portal refused the upload: HTTP ${response.statusCode()} ${response.body()}")
+        }
+        return response.body().trim()
+    }
+
+    Map status(String deploymentId) {
+        def response = send('POST', "/status?id=${URLEncoder.encode(deploymentId, 'UTF-8')}")
+        if (response.statusCode() != 200) {
+            throw new GradleException("The Central Portal does not tell the status of deployment ${deploymentId}: HTTP ${response.statusCode()} ${response.body()}")
+        }
+        return new JsonSlurper().parseText(response.body()) as Map
+    }
+
+    /**
+     * Waits until the deployment is in one of the given states and returns the state. Fails when the portal fails the
+     * deployment, and returns the state it is in when the time is up.
+     */
+    String await(String deploymentId, Collection<String> states, Duration timeout, Logger logger) {
+        long deadline = System.nanoTime() + timeout.toNanos()
+        String last = null
+        while (true) {
+            Map status = this.status(deploymentId)
+            String state = status.deploymentState
+            if (state != last) {
+                logger.lifecycle("Deployment ${deploymentId} is ${state}.")
+                last = state
+            }
+            if (state == 'FAILED') {
+                throw new GradleException("The Central Portal failed deployment ${deploymentId}: ${status.errors}")
+            }
+            if (state in states || System.nanoTime() > deadline) {
+                return state
+            }
+            Thread.sleep(10_000)
+        }
+    }
+
+    void release(String deploymentId) {
+        def response = send('POST', "/deployment/${URLEncoder.encode(deploymentId, 'UTF-8')}")
+        if (response.statusCode() != 204) {
+            throw new GradleException("The Central Portal refused to release deployment ${deploymentId}: HTTP ${response.statusCode()} ${response.body()}")
+        }
+    }
+
+    void drop(String deploymentId) {
+        def response = send('DELETE', "/deployment/${URLEncoder.encode(deploymentId, 'UTF-8')}")
+        if (response.statusCode() != 204) {
+            throw new GradleException("The Central Portal refused to drop deployment ${deploymentId}: HTTP ${response.statusCode()} ${response.body()}")
+        }
+    }
+}
 
 apply plugin: 'signing'
 
@@ -52,12 +159,22 @@ tasks.named('javadocJar', Jar) {
 }
 
 def stagingDirectory = layout.buildDirectory.dir('central-staging')
+def centralUsername = providers.gradleProperty('mavenCentralUsername')
+def centralPassword = providers.gradleProperty('mavenCentralPassword')
 
 publishing {
     repositories {
         maven {
             name = 'centralStaging'
             url = stagingDirectory
+        }
+        maven {
+            name = 'centralSnapshots'
+            url = 'https://central.sonatype.com/repository/maven-snapshots/'
+            credentials {
+                username = centralUsername.orNull
+                password = centralPassword.orNull
+            }
         }
     }
     publications.withType(MavenPublication).configureEach {
@@ -93,7 +210,18 @@ def signingPassword = providers.gradleProperty('signingPassword')
 signing {
     required = { gradle.taskGraph.hasTask(':publishToMavenCentral') }
     if (signingKey.present) {
-        useInMemoryPgpKeys(signingKey.get(), signingPassword.getOrElse(''))
+        if (signingKey.get().contains('-----BEGIN PGP')) {
+            useInMemoryPgpKeys(signingKey.get(), signingPassword.getOrElse(''))
+        } else {
+            // the id of a key in a keyring file, which the signing plugin takes from these properties
+            project.ext.set('signing.keyId', signingKey.get().trim())
+            project.ext.set('signing.password', signingPassword.getOrElse(''))
+            def keyRing = providers.gradleProperty('signingSecretKeyRingFile')
+            if (!keyRing.present) {
+                throw new GradleException('signingKey is not an ASCII-armored key, so it is taken as the id of a key, and that needs the keyring file that has it: set signingSecretKeyRingFile.')
+            }
+            project.ext.set('signing.secretKeyRingFile', keyRing.get())
+        }
     }
     sign publishing.publications
 }
@@ -131,49 +259,99 @@ def centralBundle = tasks.register('centralBundle', Zip) {
     destinationDirectory = layout.buildDirectory.dir('central-bundle')
 }
 
+def deploymentIdFile = layout.buildDirectory.file('central-bundle/deployment-id.txt')
+
 tasks.register('publishToMavenCentral') {
     group = 'publishing'
-    description = 'Uploads the bundle of artifacts to the Central Portal.'
+    description = 'Uploads the bundle of artifacts to the Central Portal and waits for it to be validated.'
     dependsOn centralBundle
 
     def bundle = centralBundle.flatMap { it.archiveFile }
-    def username = providers.gradleProperty('mavenCentralUsername')
-    def password = providers.gradleProperty('mavenCentralPassword')
+    def username = centralUsername
+    def password = centralPassword
     def publishingType = providers.gradleProperty('centralPublishingType').orElse('USER_MANAGED')
     def deploymentName = providers.provider { "${project.group}:${project.name}:${project.version}".toString() }
     def projectVersion = providers.provider { project.version.toString() }
+    def idFile = deploymentIdFile
+    outputs.file(idFile)
+    outputs.upToDateWhen { false }
 
     doLast {
         if (projectVersion.get().endsWith('-SNAPSHOT')) {
             throw new GradleException("Maven Central takes releases only, and the version is ${projectVersion.get()}. Give a release version with -Pversion=.")
         }
-        if (!username.present || !password.present) {
-            throw new GradleException('The token of the Central Portal is missing: set mavenCentralUsername and mavenCentralPassword.')
-        }
+        def portal = new CentralPortal(username, password)
         File file = bundle.get().asFile
-        String boundary = "----gradle-${UUID.randomUUID()}"
-        byte[] head = ("--${boundary}\r\n" +
-            "Content-Disposition: form-data; name=\"bundle\"; filename=\"${file.name}\"\r\n" +
-            "Content-Type: application/octet-stream\r\n\r\n").getBytes('UTF-8')
-        byte[] tail = "\r\n--${boundary}--\r\n".getBytes('UTF-8')
-        String query = "name=${URLEncoder.encode(deploymentName.get(), 'UTF-8')}&publishingType=${publishingType.get()}"
-        String token = "${username.get()}:${password.get()}".getBytes('UTF-8').encodeBase64().toString()
+        String id = portal.upload(file, deploymentName.get(), publishingType.get())
+        idFile.get().asFile.text = id
+        logger.lifecycle("Uploaded ${file.name} to the Central Portal as deployment ${id}.")
 
-        def request = java.net.http.HttpRequest.newBuilder(URI.create("https://central.sonatype.com/api/v1/publisher/upload?${query}"))
-            .header('Authorization', "Bearer ${token}")
-            .header('Content-Type', "multipart/form-data; boundary=${boundary}")
-            .POST(java.net.http.HttpRequest.BodyPublishers.concat(
-                java.net.http.HttpRequest.BodyPublishers.ofByteArray(head),
-                java.net.http.HttpRequest.BodyPublishers.ofFile(file.toPath()),
-                java.net.http.HttpRequest.BodyPublishers.ofByteArray(tail)))
-            .build()
-        def response = java.net.http.HttpClient.newHttpClient().send(request, java.net.http.HttpResponse.BodyHandlers.ofString())
-        if (response.statusCode() != 201) {
-            throw new GradleException("The Central Portal refused the upload: HTTP ${response.statusCode()} ${response.body()}")
+        boolean automatic = publishingType.get() == 'AUTOMATIC'
+        String state = portal.await(id, automatic ? ['PUBLISHED'] : ['VALIDATED', 'PUBLISHING', 'PUBLISHED'], Duration.ofMinutes(automatic ? 60 : 20), logger)
+        if (automatic) {
+            if (state != 'PUBLISHED') {
+                logger.warn("Deployment ${id} is still ${state}. See https://central.sonatype.com/publishing/deployments")
+            }
+        } else if (state == 'VALIDATED') {
+            logger.lifecycle("Release or drop it at https://central.sonatype.com/publishing/deployments, or with releaseMavenCentralDeployment or dropMavenCentralDeployment -PcentralDeploymentId=${id}")
+        } else {
+            throw new GradleException("The Central Portal has not validated deployment ${id} in time, it is ${state}. See https://central.sonatype.com/publishing/deployments")
         }
-        logger.lifecycle("Uploaded ${file.name} to the Central Portal as deployment ${response.body().trim()}.")
-        if (publishingType.get() == 'USER_MANAGED') {
-            logger.lifecycle('Release or drop it at https://central.sonatype.com/publishing/deployments once it is validated.')
+    }
+}
+
+def centralDeploymentId = providers.gradleProperty('centralDeploymentId')
+
+tasks.register('releaseMavenCentralDeployment') {
+    group = 'publishing'
+    description = 'Releases a validated deployment to Maven Central, which cannot be undone.'
+
+    def username = centralUsername
+    def password = centralPassword
+    def deploymentId = centralDeploymentId
+
+    doLast {
+        if (!deploymentId.present) {
+            throw new GradleException('Give the deployment to release with -PcentralDeploymentId=.')
+        }
+        def portal = new CentralPortal(username, password)
+        String id = deploymentId.get()
+        String state = portal.status(id).deploymentState
+        if (state == 'VALIDATED') {
+            portal.release(id)
+        } else if (!(state in ['PUBLISHING', 'PUBLISHED'])) {
+            throw new GradleException("Deployment ${id} cannot be released, it is ${state}.")
+        }
+        // From here on the release is under way and cannot be stopped, so being slow is not a failure
+        state = portal.await(id, ['PUBLISHED'], Duration.ofMinutes(60), logger)
+        if (state != 'PUBLISHED') {
+            logger.warn("Deployment ${id} is still ${state}. See https://central.sonatype.com/publishing/deployments")
+        }
+    }
+}
+
+tasks.register('dropMavenCentralDeployment') {
+    group = 'publishing'
+    description = 'Drops a deployment that has not been released from the Central Portal.'
+
+    def username = centralUsername
+    def password = centralPassword
+    def deploymentId = centralDeploymentId
+
+    doLast {
+        if (!deploymentId.present) {
+            throw new GradleException('Give the deployment to drop with -PcentralDeploymentId=.')
+        }
+        new CentralPortal(username, password).drop(deploymentId.get())
+        logger.lifecycle("Dropped deployment ${deploymentId.get()}.")
+    }
+}
+
+tasks.withType(PublishToMavenRepository).configureEach {
+    def snapshot = providers.provider { project.version.toString().endsWith('-SNAPSHOT') }
+    doFirst {
+        if (repository.name == 'centralSnapshots' && !snapshot.get()) {
+            throw new GradleException('The snapshot repository takes -SNAPSHOT versions only.')
         }
     }
 }

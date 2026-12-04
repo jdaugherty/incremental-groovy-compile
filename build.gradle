@@ -99,7 +99,7 @@ tasks.named('test', Test) {
 // Every file carries a license header. The classes derived from Gradle keep Gradle's.
 tasks.named('rat') {
     excludes = [
-        'README.md',
+        '**/*.md',
         'LICENSE',
         'NOTICE',
         '.gitignore',
